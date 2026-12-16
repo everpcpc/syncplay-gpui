@@ -11,6 +11,11 @@ A modern, cross-platform Syncplay client built with Rust and [gpui-kit](https://
 
 **[macOS (Apple Silicon)](https://github.com/everpcpc/syncplay-gpui/releases/latest/download/syncplay_aarch64.dmg) · [macOS (Intel)](https://github.com/everpcpc/syncplay-gpui/releases/latest/download/syncplay_x64.dmg) · [Windows](https://github.com/everpcpc/syncplay-gpui/releases/latest/download/syncplay_x64-setup.exe) · [Linux](https://github.com/everpcpc/syncplay-gpui/releases/latest/download/syncplay_x86_64-unknown-linux-gnu.tar.gz)**
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark.png">
+  <img src="docs/screenshots/light.png" alt="Syncplay room with users, shared playlist and chat" width="800">
+</picture>
+
 </div>
 
 ## Installation
