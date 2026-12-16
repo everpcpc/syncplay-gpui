@@ -449,6 +449,8 @@ impl AppStore {
             if result.is_ok() {
                 if let Some(media) = initial_media.clone() {
                     commands::playlist::queue_initial_media(&core, media);
+                    // Login and the room snapshot may already have been processed.
+                    commands::playlist::open_initial_media_if_ready(&core).await;
                 }
             }
             if result.is_err() {
