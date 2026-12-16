@@ -517,6 +517,15 @@ async fn complete_server_login(state: &Arc<AppState>, hello: HelloMessage) {
         schedule_player_feature_sync(state.clone(), connection);
     }
     start_room_warning_loop(state.clone());
+    // The server sends the joined room's playlist before its Hello reply, so
+    // the snapshot that launch media waits for has usually arrived already.
+    // Opening may wait on the player, so keep it off the receive path.
+    if state.pending_initial_media.lock().is_some() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::commands::playlist::open_initial_media_if_ready(&state).await;
+        });
+    }
 
     state.emit_event(
         "connection-status-changed",
@@ -4935,6 +4944,118 @@ mod lifecycle_tests {
         })
         .await
         .expect("missing playstate-only response")
+    }
+
+    /// The upstream server's `handleHello` adds the watcher to the room (which
+    /// sends the room playlist and index) before replying with Hello.
+    fn send_upstream_join_sequence(server: &FakeSyncplayServer, files: &[&str]) {
+        let files = serde_json::to_string(files).unwrap();
+        server
+            .send_raw_line(format!(
+                r#"{{"Set": {{"playlistChange": {{"user": null, "files": {files}}}}}}}"#
+            ))
+            .unwrap();
+        server
+            .send_raw_line(r#"{"Set": {"playlistIndex": {"user": null, "index": 0}}}"#)
+            .unwrap();
+        server
+            .send(FakeSyncplayServer::hello_response("alice", "room"))
+            .unwrap();
+    }
+
+    async fn next_client_playlist_change(
+        server: &mut FakeSyncplayServer,
+        wait: Duration,
+    ) -> Option<Vec<String>> {
+        timeout(wait, async {
+            loop {
+                match server.next_received().await {
+                    Some(ProtocolMessage::Set { Set }) => {
+                        if let Some(change) = Set.playlist_change {
+                            break change.files;
+                        }
+                    }
+                    Some(_) => continue,
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn connect_to_fake_server(state: &Arc<AppState>) -> FakeSyncplayServer {
+        let factory = Arc::new(FakePlayerFactory::default());
+        *state.fake_player_factory.lock() = Some(factory);
+        let mut server = FakeSyncplayServer::start().await.unwrap();
+        connect_to_server_state(
+            server.host(),
+            server.port(),
+            "alice".to_string(),
+            "room".to_string(),
+            None,
+            state,
+        )
+        .await
+        .unwrap();
+        expect_client_tls_or_hello(&mut server).await;
+        server
+    }
+
+    #[tokio::test]
+    async fn launch_media_opens_when_room_playlist_precedes_server_hello() {
+        let state = AppState::new();
+        let mut server = connect_to_fake_server(&state).await;
+        let target = "https://media.example.test/launch.m3u8".to_string();
+        crate::commands::playlist::queue_initial_media(&state, target.clone());
+
+        send_upstream_join_sequence(&server, &["existing.mkv"]);
+
+        let files = next_client_playlist_change(&mut server, Duration::from_secs(2))
+            .await
+            .expect("launch media must be published after login completes");
+        assert_eq!(files, vec!["existing.mkv".to_string(), target]);
+        assert!(state.pending_initial_media.lock().is_none());
+        assert!(
+            next_client_playlist_change(&mut server, Duration::from_millis(200))
+                .await
+                .is_none(),
+            "launch media must be published exactly once"
+        );
+        server.close();
+    }
+
+    #[tokio::test]
+    async fn launch_media_queued_after_login_opens_exactly_once() {
+        let state = AppState::new();
+        let mut server = connect_to_fake_server(&state).await;
+        send_upstream_join_sequence(&server, &["existing.mkv"]);
+        timeout(Duration::from_secs(2), async {
+            while !(state.is_connected() && state.playback.state.lock().received_server_index) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let target = "https://media.example.test/late.m3u8".to_string();
+        crate::commands::playlist::queue_initial_media(&state, target.clone());
+        tokio::join!(
+            crate::commands::playlist::open_initial_media_if_ready(&state),
+            crate::commands::playlist::open_initial_media_if_ready(&state),
+        );
+
+        let files = next_client_playlist_change(&mut server, Duration::from_secs(2))
+            .await
+            .expect("media queued after login must still be published");
+        assert_eq!(files, vec!["existing.mkv".to_string(), target]);
+        assert!(
+            next_client_playlist_change(&mut server, Duration::from_millis(200))
+                .await
+                .is_none(),
+            "concurrent attempts must publish the launch media once"
+        );
+        server.close();
     }
 
     async fn send_server_state_and_expect_client_state(

@@ -23,9 +23,18 @@ pub fn queue_initial_media(state: &Arc<AppState>, target: String) {
     });
 }
 
-pub(crate) async fn open_initial_media_if_ready(state: &Arc<AppState>) {
-    let pending = state.pending_initial_media.lock().clone();
-    let Some(pending) = pending else {
+/// Open the queued launch media once the session is logged in and the room's
+/// playlist snapshot has arrived. The upstream server sends the room playlist
+/// before its Hello reply, and the app may queue the media after either one,
+/// so this is attempted from every one of those points; whichever call sees
+/// all prerequisites first claims the pending entry.
+pub async fn open_initial_media_if_ready(state: &Arc<AppState>) {
+    let Some(generation) = state
+        .pending_initial_media
+        .lock()
+        .as_ref()
+        .map(|pending| pending.connection_generation)
+    else {
         return;
     };
     let shared_playlist = {
@@ -40,12 +49,21 @@ pub(crate) async fn open_initial_media_if_ready(state: &Arc<AppState>) {
         || state
             .connection_session_generation
             .load(std::sync::atomic::Ordering::Acquire)
-            != pending.connection_generation
+            != generation
         || !ready
     {
         return;
     }
-    state.pending_initial_media.lock().take();
+    let pending = {
+        let mut slot = state.pending_initial_media.lock();
+        match slot.as_ref() {
+            Some(pending) if pending.connection_generation == generation => slot.take(),
+            _ => None,
+        }
+    };
+    let Some(pending) = pending else {
+        return;
+    };
     let snapshot = state.playback.snapshot();
     if shared_playlist {
         let current = snapshot
