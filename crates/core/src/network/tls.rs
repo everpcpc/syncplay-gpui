@@ -18,9 +18,7 @@ pub fn create_tls_connector_with_extra_roots<I>(extra_roots: I) -> Result<TlsCon
 where
     I: IntoIterator<Item = Certificate>,
 {
-    let native_roots = rustls_native_certs::load_native_certs()?
-        .into_iter()
-        .map(|cert| Certificate(cert.0));
+    let native_roots = native_roots_or_empty(rustls_native_certs::load_native_certs());
     let root_store = build_root_cert_store(native_roots, extra_roots)?;
 
     let config = ClientConfig::builder()
@@ -31,6 +29,21 @@ where
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+/// An unreadable OS store must not disable TLS: the bundled Mozilla roots still
+/// cover public CAs (the official client relies on a bundled store too). For
+/// example, `SSL_CERT_FILE` set to an empty string makes the native loader fail.
+fn native_roots_or_empty(
+    result: std::io::Result<Vec<rustls_native_certs::Certificate>>,
+) -> Vec<Certificate> {
+    match result {
+        Ok(certs) => certs.into_iter().map(|cert| Certificate(cert.0)).collect(),
+        Err(error) => {
+            tracing::warn!("Failed to load system root certificates, using bundled roots: {error}");
+            Vec::new()
+        }
+    }
+}
+
 fn build_root_cert_store<N, E>(native_roots: N, extra_roots: E) -> Result<RootCertStore>
 where
     N: IntoIterator<Item = Certificate>,
@@ -38,7 +51,10 @@ where
 {
     let mut root_store = RootCertStore::empty();
     for cert in native_roots {
-        root_store.add(&cert)?;
+        // One malformed OS certificate must not discard the rest of the store.
+        if let Err(error) = root_store.add(&cert) {
+            tracing::warn!("Skipping unparsable system root certificate: {error}");
+        }
     }
 
     // Bundled roots cover public CAs missing from an OS store while preserving local roots.
@@ -82,6 +98,24 @@ pub async fn upgrade_to_tls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_native_store_falls_back_to_bundled_roots() {
+        let native = native_roots_or_empty(Err(std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(native.is_empty());
+        let roots = build_root_cert_store(native, std::iter::empty::<Certificate>()).unwrap();
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+
+    #[test]
+    fn malformed_native_root_is_skipped() {
+        let roots = build_root_cert_store(
+            [Certificate(b"not a certificate".to_vec())],
+            std::iter::empty::<Certificate>(),
+        )
+        .unwrap();
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+    }
 
     #[test]
     fn bundled_roots_include_gts_without_native_roots() {
